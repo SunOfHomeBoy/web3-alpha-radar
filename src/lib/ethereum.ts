@@ -9,11 +9,13 @@ import { mainnet } from "viem/chains";
 import type { ETHPriceData, GasData, WhaleTransfer } from "./types";
 
 // ============================
-// Viem 公共客户端（Ethereum 主网）
+// Viem 公共客户端
+// 通过 Next.js API 代理 /api/rpc 访问链上数据
+// （浏览器直连外部节点会被网络拦截，走本地代理可绕过）
 // ============================
 export const publicClient = createPublicClient({
   chain: mainnet,
-  transport: http(),
+  transport: http("/api/rpc"),
 });
 
 // ============================
@@ -98,48 +100,48 @@ export async function getWhaleTransfers(
 }
 
 // ============================
-// 获取 ETH 价格（通过 CoinGecko 免费 API）
+// 带超时的 fetch 工具
+// ============================
+function fetchWithTimeout(url: string, timeoutMs: number = 10000): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  return fetch(url, { signal: controller.signal }).finally(() => clearTimeout(timer));
+}
+
+// ============================
+// 获取 ETH 实时价格（通过本地 API 代理）
 // ============================
 export async function getETHPrice(): Promise<number> {
   try {
-    const res = await fetch(
-      "https://api.coingecko.com/api/v3/simple/price?ids=ethereum&vs_currencies=usd",
-      { next: { revalidate: 60 } }
-    );
+    const res = await fetchWithTimeout("/api/price", 8000);
+    if (!res.ok) return 0;
     const data = await res.json();
-    return data?.ethereum?.usd ?? 0;
+    return data?.price ?? 0;
   } catch {
     return 0;
   }
 }
 
 // ============================
-// 获取 ETH 历史价格（CoinGecko 最近 7 天）
+// 获取 ETH 历史价格（通过本地 API 代理）
 // ============================
 export async function getETHPriceHistory(days: number = 7): Promise<ETHPriceData[]> {
   try {
-    const res = await fetch(
-      `https://api.coingecko.com/api/v3/coins/ethereum/market_chart?vs_currency=usd&days=${days}`,
-      { next: { revalidate: 300 } }
-    );
+    const res = await fetchWithTimeout(`/api/price-history?days=${days}`, 12000);
+    if (!res.ok) return [];
     const data = await res.json();
-    if (!data?.prices) return [];
-
-    return data.prices.map(([timestamp, price]: [number, number]) => ({
-      timestamp,
-      price: Math.round(price * 100) / 100,
-    }));
+    return data?.prices ?? [];
   } catch {
     return [];
   }
 }
 
 // ============================
-// 一键获取所有 Dashboard 数据
+// 一键获取所有 Dashboard 数据（容错：某个请求失败不影响其他）
 // ============================
 export async function fetchDashboardData() {
-  const [price, priceHistory, gasHistory, whaleTransfers, currentGas] =
-    await Promise.all([
+  const [priceRes, historyRes, gasRes, whaleRes, gasNowRes] =
+    await Promise.allSettled([
       getETHPrice(),
       getETHPriceHistory(7),
       getGasHistory(10),
@@ -147,9 +149,15 @@ export async function fetchDashboardData() {
       getCurrentGas(),
     ]);
 
+  const currentPrice = priceRes.status === "fulfilled" ? priceRes.value : 0;
+  const prices = historyRes.status === "fulfilled" ? historyRes.value : [];
+  const gasHistory = gasRes.status === "fulfilled" ? gasRes.value : [];
+  const whaleTransfers = whaleRes.status === "fulfilled" ? whaleRes.value : [];
+  const currentGas = gasNowRes.status === "fulfilled" ? gasNowRes.value : 0;
+
   return {
-    currentPrice: price,
-    prices: priceHistory,
+    currentPrice,
+    prices,
     gasHistory,
     whaleTransfers,
     currentGas,
